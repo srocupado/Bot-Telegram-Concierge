@@ -38,8 +38,12 @@ class _API:
     imita o Opus 5.5 (400 em tool_choice forçado)."""
 
     def __init__(self, recusa_forcado: bool, erro_400: str | None = None,
-                 dossie: str = "sem cobertura web ainda", stop_dossie: str = "end_turn"):
+                 dossie: str = "sem cobertura web ainda", stop_dossie: str = "end_turn",
+                 fila: list | None = None):
         self.corpos: list[dict] = []
+        # respostas de redação, na ordem dos pedidos (None = resposta sem nota);
+        # sem fila, toda redação devolve _NOTA
+        self.fila = fila
         self.dossie, self.stop_dossie = dossie, stop_dossie
         api = self
 
@@ -54,6 +58,13 @@ class _API:
                     return self._ok([{"type": "text", "text": api.dossie}],
                                     stop=api.stop_dossie)
                 forcado = corpo.get("tool_choice", {}).get("type") == "tool"
+                if api.fila is not None:
+                    nota = api.fila.pop(0)
+                    if nota is None:
+                        return self._ok([{"type": "text", "text": "não consegui"}])
+                    return self._ok([{"type": "tool_use", "id": "tu_1",
+                                      "name": "nota_tecnica", "input": nota}],
+                                    stop="tool_use")
                 if erro_400:
                     return self._erro(erro_400)
                 if forcado and recusa_forcado:
@@ -119,7 +130,9 @@ def test_opus55_recusa_ferramenta_forcada_e_a_nota_sai_por_json(monkeypatch) -> 
     schema = oc["format"]["schema"]
     assert oc["format"]["type"] == "json_schema"
     assert schema["additionalProperties"] is False
-    assert set(schema["required"]) == set(_NOTA)
+    # o esquema é o da nota ESTRUTURADA (dez/2026), no formato estrito da API
+    props = dou_monitor._NOTA_TOOL["input_schema"]["properties"]
+    assert set(schema["required"]) == set(props) and "secoes" in props
 
 
 def test_modelo_que_aceita_ferramenta_segue_igual_ao_de_antes(monkeypatch) -> None:
@@ -146,7 +159,11 @@ def test_outro_400_nao_tenta_json_e_cai_no_texto_base(monkeypatch) -> None:
     regra de antes (None → DOCX com aviso "sem análise da IA")."""
     api = _API(recusa_forcado=False, erro_400="effort: invalid value for this model")
     assert _gerar(monkeypatch, api, "claude-haiku-4-5", "max") is None
-    assert len(api.notas()) == 1
+    # duas redações (estruturada e, pela rede, a clássica), as duas pelo
+    # caminho da ferramenta: nenhuma troca para JSON estruturado
+    assert len(api.notas()) == 2
+    assert all("tool_choice" in c and "format" not in c.get("output_config", {})
+               for c in api.notas())
 
 
 # ───────────── /dou_provider esforco ─────────────
@@ -219,3 +236,83 @@ def test_pesquisa_cortada_no_teto_avisa_no_log(monkeypatch, caplog) -> None:
     with caplog.at_level(logging.WARNING, logger="bot.services.dou_monitor"):
         _gerar(monkeypatch, api, "claude-opus-5-5", None)
     assert any("cortada no teto" in r.getMessage() for r in caplog.records)
+
+
+# ───────────── nota estruturada + rede para o formato clássico ─────────────
+
+_ESTRUTURADA = {
+    "ementa": "Desenrola", "sintese": "Renegocia dívidas.", "p1_contexto": "c",
+    "eixos": [{"eixo": "Crédito", "dispositivo": "art. 2º", "conteudo": "x"}],
+    "pontos_atencao": [{"titulo": "Risco", "texto": "y"}],
+    "secoes": [{"titulo": "Linha", "dispositivos": "art. 2º", "abertura": "a",
+                "quadro": [{"aspecto": "Teto", "onde": "§ 1º", "regra": "r"}],
+                "fecho": ""}],
+}
+
+
+def _objetos(schema: dict):
+    if schema.get("type") == "object":
+        yield schema
+        for v in schema["properties"].values():
+            yield from _objetos(v)
+    elif schema.get("type") == "array":
+        yield from _objetos(schema["items"])
+
+
+def test_esquema_estrito_vale_para_todos_os_niveis() -> None:
+    """A saída estruturada da API exige additionalProperties=false e todos os
+    campos obrigatórios em CADA objeto — inclusive linha de quadro e seção."""
+    for schema in (dou_monitor._NOTA_JSON_SCHEMA, dou_monitor._NOTA_JSON_SCHEMA_CLASSICA):
+        objetos = list(_objetos(schema))
+        for o in objetos:
+            assert o["additionalProperties"] is False
+            assert set(o["required"]) == set(o["properties"])
+    # raiz + eixos + pontos + atos + seção + linha do quadro da seção
+    assert len(list(_objetos(dou_monitor._NOTA_JSON_SCHEMA))) == 6
+
+
+def test_pedido_da_nota_e_o_estruturado(monkeypatch) -> None:
+    api = _API(recusa_forcado=False, fila=[_ESTRUTURADA])
+    nota = _gerar(monkeypatch, api, "claude-sonnet-5", None)
+    assert nota == _ESTRUTURADA
+    (unica,) = api.notas()
+    props = unica["tools"][0]["input_schema"]["properties"]
+    assert {"sintese", "eixos", "pontos_atencao", "secoes", "regulamentacao",
+            "vigencia", "p1_contexto"} <= set(props)
+    assert "p2_dispositivos" not in props
+    assert "ESTRUTURA DA NOTA" in unica["system"][0]["text"]
+    assert "5 parágrafos" not in unica["messages"][0]["content"]
+
+
+def test_estruturada_nao_sai_e_a_nota_e_refeita_no_formato_classico(monkeypatch, caplog) -> None:
+    """Premissa do projeto: a MP não fica sem análise. Resposta sem nota na
+    1ª redação → 2ª redação com o esquema e o prompt de cinco parágrafos; a
+    pesquisa NÃO é refeita."""
+    import logging
+    api = _API(recusa_forcado=False, fila=[None, _NOTA])
+    with caplog.at_level(logging.WARNING, logger="bot.services.dou_monitor"):
+        nota = _gerar(monkeypatch, api, "claude-sonnet-5", "high")
+    assert nota == _NOTA
+    assert len(api.pesquisas()) == 1
+    primeira, segunda = api.notas()
+    assert "secoes" in primeira["tools"][0]["input_schema"]["properties"]
+    props = segunda["tools"][0]["input_schema"]["properties"]
+    assert "secoes" not in props and "p2_dispositivos" in props
+    assert "ESTRUTURA (5 parágrafos)" in segunda["system"][0]["text"]
+    assert "estrutura de 5 parágrafos" in segunda["messages"][0]["content"]
+    assert segunda["output_config"] == {"effort": "high"}
+    assert any("refazendo no formato clássico" in r.message for r in caplog.records)
+
+
+def test_resposta_estruturada_vazia_tambem_aciona_a_rede(monkeypatch) -> None:
+    vazia = {"ementa": "Desenrola", "sintese": "", "eixos": [], "pontos_atencao": [],
+             "p1_contexto": "", "secoes": []}
+    api = _API(recusa_forcado=False, fila=[vazia, _NOTA])
+    assert _gerar(monkeypatch, api, "claude-sonnet-5", None) == _NOTA
+    assert len(api.notas()) == 2
+
+
+def test_nenhuma_das_duas_redacoes_sai_e_cai_no_texto_base(monkeypatch) -> None:
+    api = _API(recusa_forcado=False, fila=[None, None])
+    assert _gerar(monkeypatch, api, "claude-sonnet-5", None) is None
+    assert len(api.notas()) == 2

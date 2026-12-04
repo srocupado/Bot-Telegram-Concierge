@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.config import settings
 from bot.db.models import DouSeenMP, ProactiveNotice
+from bot.services import nota_docx
 from bot.services.llm.gemini_impl import gerar
 
 logger = logging.getLogger(__name__)
@@ -1019,7 +1020,7 @@ _SERIE_MPS_2026 = (
     "Defesa Civil (1.339→1.342→1.346→1.347)."
 )
 
-_NOTA_SYSTEM = (
+_NOTA_REGRAS = (
     "Você é assessor legislativo sênior da Liderança do Podemos na Câmara dos "
     "Deputados, especializado em Medidas Provisórias do governo federal. "
     "Redige Notas Técnicas padronizadas, com rigor jurídico e linguagem "
@@ -1070,6 +1071,13 @@ _NOTA_SYSTEM = (
     "   (ANP, BNDES, BB, Caixa, etc.); (v) vigência e regra de prorrogação;\n"
     "   (vi) mecanismo de apuração; (vii) condicionantes (repasse ao\n"
     "   consumidor, habilitação prévia, comprovação, prestação de contas).\n\n"
+)
+
+# Estrutura CLÁSSICA (até dez/2026): cinco parágrafos corridos. Continua aqui
+# como rede — quando a nota estruturada não sai (modelo recusa o esquema,
+# resposta vazia/truncada), a redação é refeita neste formato, que roda em
+# produção desde o início, e a MP não fica sem análise.
+_ESTRUTURA_CLASSICA = (
     "ESTRUTURA (5 parágrafos):\n"
     "1. CONTEXTO — por que a MP foi editada: evento motivador, dados "
     "quantitativos, atores políticos, MPs correlatas anteriores, conexão "
@@ -1088,10 +1096,74 @@ _NOTA_SYSTEM = (
     "Cada parágrafo de análise deve ser denso e substantivo (várias frases). "
     "Se a MP for curta, deixe parágrafos 3-5 vazios (string vazia) em vez de "
     "encher de linguiça. Se for extensa, adense.\n\n"
-    f"SÉRIE DE MPs 2026 (para cruzar referências no contexto): {_SERIE_MPS_2026}"
 )
 
-_NOTA_TOOL = {
+# Estrutura da nota no formato da Nota Técnica Analítica (dez/2026, pedido do
+# dono): em vez de cinco parágrafos, a IA entrega as PARTES do documento —
+# frase-síntese, quadro "O que a MP faz", pontos de atenção, objetivos,
+# contexto, uma seção com quadro por instrumento, leitura de conjunto,
+# regulamentação e vigência. O DOCX é montado a partir delas (nota_docx.py).
+_ESTRUTURA_NOVA = (
+    "ESTRUTURA DA NOTA (um campo da resposta para cada parte do documento):\n"
+    "- sintese: UMA frase que diz o que a MP faz, sem número de artigo. "
+    "Ex.: 'Concentra três instrumentos de apoio à aviação regular: "
+    "financiamento reembolsável para capital de giro, com risco assumido pela "
+    "União; postergação de tarifas de navegação aérea; e redução do IRRF "
+    "sobre o arrendamento de aeronaves.'\n"
+    "- eixos: quadro 'O que a MP faz' — de 2 a 6 linhas, uma por eixo ou "
+    "instrumento da MP. Em cada linha: eixo (nome curto: 'Crédito', "
+    "'Renúncia de receita', 'Subvenção'), dispositivo ('art. 2º') e conteudo "
+    "(1 ou 2 frases: o que prevê, o valor ou limite e a natureza fiscal).\n"
+    "- eixos_obs: uma frase de fecho do quadro, quando couber (ex.: se algum "
+    "eixo configura crédito extraordinário e a incidência do art. 167, § 3º, "
+    "da Constituição); senão, vazio.\n"
+    "- pontos_atencao: de 3 a 5 pontos que o parlamentar precisa ter em "
+    "mente — risco fiscal, renúncia de receita, condicionantes de acesso, "
+    "dependência de regulamentação, prazos. Em cada ponto: titulo (2 ou 3 "
+    "palavras) e texto (1 ou 2 frases, com o dispositivo).\n"
+    "- p1_contexto: OBJETIVOS — o que a MP faz em linhas gerais e por que foi "
+    "editada: evento motivador, dados quantitativos, atores políticos, "
+    "conexão econômica/geopolítica. Um ou dois parágrafos (separe parágrafos "
+    "com uma linha em branco).\n"
+    "- contexto, contexto_atos, contexto_fecho: CONTEXTO — a MP dentro do "
+    "conjunto de atos correlatos. contexto abre (uma ou duas frases); "
+    "contexto_atos lista os atos anteriores do mesmo pacote ou da mesma "
+    "série, um por linha: ato ('MP nº 1.340'), data ('12 de março de 2026') e "
+    "objeto; contexto_fecho diz como esta MP se liga a eles (remissões, "
+    "condicionantes). Sem atos correlatos: lista vazia e textos vazios.\n"
+    "- secoes: o CORPO — uma seção para cada instrumento ou eixo da MP (ou "
+    "para cada lei alterada), na ordem do texto. Em cada seção: titulo (sem "
+    "numeração), dispositivos ('art. 2º', 'arts. 4º e 5º'), abertura (um "
+    "parágrafo: o que o dispositivo cria ou autoriza, valores/prazos/limites "
+    "e o efeito prático), quadro e fecho. O quadro tem uma linha por regra "
+    "relevante: aspecto (1 a 3 palavras: 'Risco', 'Garantias', 'Condição', "
+    "'Perda do benefício'), onde ('§ 1º', 'art. 5º') e regra — a regra E o "
+    "seu efeito prático, aplicando a REGRA DE IMPACTO. O fecho é um parágrafo "
+    "opcional com o efeito prático de conjunto, exclusões e regras "
+    "complementares. Para crédito extraordinário, o quadro detalha o Anexo "
+    "(órgão/UO, programa, ação, GND, fonte, localização, estimativa física) "
+    "e a seção cita o art. 167, § 3º, da Constituição.\n"
+    "- leitura: LEITURA DE CONJUNTO E IMPACTO FISCAL — um ou dois parágrafos: "
+    "conexão com o pacote normativo mais amplo, impacto fiscal consolidado, "
+    "natureza da despesa (investimento vs. custeio), contexto político.\n"
+    "- regulamentacao: os atos infralegais de que a MP depende para "
+    "funcionar, um por item (ex.: 'resolução do Conselho Monetário Nacional "
+    "sobre condições financeiras e elegibilidade da linha'). Lista vazia se "
+    "não houver.\n"
+    "- vigencia: uma ou duas frases — quando a MP entra em vigor e, se "
+    "houver, a produção de efeitos escalonada.\n\n"
+    "Os textos devem ser densos e substantivos, mas cada informação aparece "
+    "UMA vez no lugar certo: o detalhe de cada regra fica no quadro da seção, "
+    "não repetido na abertura. Se a MP for curta, use menos seções e deixe "
+    "vazios os campos que não se aplicam, em vez de encher de linguiça. Se "
+    "for extensa, adense.\n\n"
+)
+
+_NOTA_SERIE = f"SÉRIE DE MPs 2026 (para cruzar referências no contexto): {_SERIE_MPS_2026}"
+_NOTA_SYSTEM = _NOTA_REGRAS + _ESTRUTURA_NOVA + _NOTA_SERIE
+_NOTA_SYSTEM_CLASSICO = _NOTA_REGRAS + _ESTRUTURA_CLASSICA + _NOTA_SERIE
+
+_NOTA_TOOL_CLASSICA = {
     "name": "nota_tecnica",
     "description": "Emite o conteúdo estruturado da Nota Técnica da Medida Provisória.",
     "input_schema": {
@@ -1108,6 +1180,79 @@ _NOTA_TOOL = {
             "p5_fechamento": {"type": "string", "description": "Parágrafo 5 — fechamento (vazio se MP curta)."},
         },
         "required": ["ementa", "p1_contexto", "p2_dispositivos"],
+    },
+}
+
+
+def _txt(descricao: str) -> dict:
+    return {"type": "string", "description": descricao}
+
+
+def _linhas(descricao: str, campos: dict[str, str]) -> dict:
+    """Lista de linhas de um quadro: objetos só com campos de texto."""
+    return {"type": "array", "description": descricao, "items": {
+        "type": "object",
+        "properties": {k: _txt(v) for k, v in campos.items()},
+        "required": list(campos),
+    }}
+
+
+# Formato da Nota Técnica Analítica (dez/2026): as partes do documento, na
+# ordem em que aparecem. O prompt (_ESTRUTURA_NOVA) explica cada campo.
+_NOTA_TOOL = {
+    "name": "nota_tecnica",
+    "description": "Emite o conteúdo estruturado da Nota Técnica da Medida Provisória.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "ementa": _txt("Ementa oficial da MP, limpa, sem aspas."),
+            "sintese": _txt("Frase-síntese: UMA frase dizendo o que a MP faz."),
+            "eixos": _linhas("Quadro 'O que a MP faz': 2 a 6 eixos.", {
+                "eixo": "Nome curto do eixo ou instrumento.",
+                "dispositivo": "Onde está, ex.: 'art. 2º'.",
+                "conteudo": "O que prevê, valor/limite e natureza fiscal (1 ou 2 frases).",
+            }),
+            "eixos_obs": _txt("Frase de fecho do quadro de eixos (vazio se não houver)."),
+            "pontos_atencao": _linhas("Pontos de atenção para o parlamentar: 3 a 5.", {
+                "titulo": "Rótulo de 2 ou 3 palavras.",
+                "texto": "1 ou 2 frases, citando o dispositivo.",
+            }),
+            "p1_contexto": _txt("Objetivos: o que a MP faz em linhas gerais e por que foi editada."),
+            "contexto": _txt("Contexto: abertura sobre os atos correlatos (vazio se não houver)."),
+            "contexto_atos": _linhas("Atos correlatos, um por linha (lista vazia se não houver).", {
+                "ato": "Ex.: 'MP nº 1.340'.",
+                "data": "Ex.: '12 de março de 2026'.",
+                "objeto": "O que o ato fez.",
+            }),
+            "contexto_fecho": _txt("Como esta MP se liga aos atos correlatos (vazio se não houver)."),
+            "secoes": {
+                "type": "array",
+                "description": "Corpo: uma seção por instrumento/eixo da MP, na ordem do texto.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "titulo": _txt("Título da seção, sem numeração."),
+                        "dispositivos": _txt("Dispositivos da seção, ex.: 'art. 2º'."),
+                        "abertura": _txt("Parágrafo: o que o dispositivo cria/autoriza e o efeito prático."),
+                        "quadro": _linhas("Uma linha por regra relevante.", {
+                            "aspecto": "1 a 3 palavras.",
+                            "onde": "Ex.: '§ 1º'.",
+                            "regra": "A regra e o seu efeito prático.",
+                        }),
+                        "fecho": _txt("Parágrafo de fecho da seção (vazio se não houver)."),
+                    },
+                    "required": ["titulo", "dispositivos", "abertura", "quadro", "fecho"],
+                },
+            },
+            "leitura": _txt("Leitura de conjunto e impacto fiscal."),
+            "regulamentacao": {
+                "type": "array",
+                "description": "Atos infralegais de que a MP depende, um por item (lista vazia se nenhum).",
+                "items": {"type": "string"},
+            },
+            "vigencia": _txt("Vigência: quando entra em vigor e produção de efeitos."),
+        },
+        "required": ["ementa", "sintese", "eixos", "pontos_atencao", "p1_contexto", "secoes"],
     },
 }
 
@@ -1174,7 +1319,7 @@ async def _pesquisar_contexto(client, mp: dict, *, model: str | None = None) -> 
         return ""
 
 
-def _nota_user_content(mp: dict, dossie: str) -> str:
+def _nota_user_content(mp: dict, dossie: str, *, classico: bool = False) -> str:
     return (
         # Default HONESTO: 'Normal' silencioso rotulou a MP 1.382 (extra de
         # sábado) como edição normal no prompt — e o LLM repetiu na nota.
@@ -1189,7 +1334,8 @@ def _nota_user_content(mp: dict, dossie: str) -> str:
         # das MPs sem inflar o prompt; megapacote (>50k chars de texto legal)
         # é o caso raro, fica truncado mas mantém prazos+ementa+inicio.
         f"{(mp.get('texto_integral') or 'Não disponível')[:50000]}\n\n"
-        "Emita a nota técnica seguindo a estrutura de 5 parágrafos."
+        + ("Emita a nota técnica seguindo a estrutura de 5 parágrafos." if classico
+           else "Emita a nota técnica preenchendo cada parte da estrutura da nota.")
     )
 
 
@@ -1239,29 +1385,74 @@ def _aparar_frase_meta(frase: str) -> str | None:
     return None
 
 
-_CAMPOS_NOTA = ("p1_contexto", "p2_dispositivos", "p3_continuacao",
-                "p4_sintese", "p5_fechamento")
-
-
-def _filtrar_meta_processo(nota: dict) -> dict:
-    for campo in _CAMPOS_NOTA:
-        texto = nota.get(campo)
-        if not texto or not isinstance(texto, str):
-            continue
+def _filtrar_texto(texto: str) -> str:
+    """Apara as frases de `texto` que falam do processo de pesquisa. Trabalha
+    parágrafo a parágrafo (linhas), pra não colar parágrafos ao remontar."""
+    linhas = []
+    for linha in texto.split("\n"):
         frases, mexeu = [], False
-        for frase in _FIM_DE_FRASE_RE.split(texto):
+        for frase in _FIM_DE_FRASE_RE.split(linha):
             aparada = _aparar_frase_meta(frase)
             if aparada != frase:
                 mexeu = True
             if aparada is not None:
                 frases.append(aparada)
-        if mexeu:
-            nota[campo] = " ".join(frases).strip()
+        linhas.append(" ".join(frases).strip() if mexeu else linha)
+    return "\n".join(linhas)
+
+
+def _filtrar_no(no, onde: str):
+    """Percorre a nota (dict / lista / texto) e filtra cada texto. A nota
+    estruturada tem texto em vários níveis (seções, linhas de quadro)."""
+    if isinstance(no, str):
+        novo = _filtrar_texto(no) if no else no
+        if novo != no:
             logger.warning(
                 "dou: nota mencionava o processo de pesquisa em %s; trecho aparado",
-                campo,
+                onde,
             )
+        return novo
+    if isinstance(no, list):
+        return [_filtrar_no(x, onde) for x in no]
+    if isinstance(no, dict):
+        return {k: _filtrar_no(v, f"{onde}.{k}") for k, v in no.items()}
+    return no
+
+
+def _filtrar_meta_processo(nota: dict) -> dict:
+    for campo, valor in list(nota.items()):
+        if campo != "ementa":       # a ementa é texto oficial, não da IA
+            nota[campo] = _filtrar_no(valor, campo)
     return nota
+
+
+def _nota_serve(nota, *, classico: bool = False) -> bool:
+    """A resposta do modelo dá uma nota? Estruturada: tem ao menos um dos
+    blocos do formato novo. Clássica: tem os dois primeiros parágrafos."""
+    if not isinstance(nota, dict):
+        return False
+    if nota.get("p1_contexto") and nota.get("p2_dispositivos"):
+        return True
+    return not classico and nota_docx.estruturada(nota_docx.normalizar_nota(nota))
+
+
+async def _redigir_com_rede(redigir, mp: dict) -> dict | None:
+    """Redação com rede: tenta a nota ESTRUTURADA; se não sair (erro, resposta
+    vazia, truncada ou fora do esquema), refaz no formato CLÁSSICO de cinco
+    parágrafos — o que roda em produção desde o início. A MP não fica sem
+    análise por causa do formato novo (premissa: não perder MP).
+
+    `redigir(classico)` devolve o dict da nota ou None e NÃO levanta."""
+    nota = await redigir(False)
+    if _nota_serve(nota):
+        return nota
+    logger.warning(
+        "dou: nota estruturada não saiu para a MP %s/%s; refazendo no formato "
+        "clássico (5 parágrafos)", mp.get("numero"), mp.get("ano"))
+    classica = await redigir(True)
+    # se nem a clássica serve, vale o que houver (comportamento de antes:
+    # resposta incompleta ainda era entregue; nada → texto base)
+    return classica or nota or None
 
 
 async def generate_nota_tecnica(
@@ -1286,11 +1477,19 @@ async def generate_nota_tecnica(
 # Mesmo schema da ferramenta, no formato de saída estruturada (JSON validado
 # pela API): todo objeto precisa de additionalProperties=false, e os campos
 # "vazio se MP curta" viram obrigatórios — o modelo devolve "" neles.
-_NOTA_JSON_SCHEMA = {
-    **_NOTA_TOOL["input_schema"],
-    "required": list(_NOTA_TOOL["input_schema"]["properties"]),
-    "additionalProperties": False,
-}
+def _schema_estrito(s: dict) -> dict:
+    if s.get("type") == "object":
+        return {**s,
+                "properties": {k: _schema_estrito(v) for k, v in s["properties"].items()},
+                "required": list(s["properties"]),
+                "additionalProperties": False}
+    if s.get("type") == "array":
+        return {**s, "items": _schema_estrito(s["items"])}
+    return s
+
+
+_NOTA_JSON_SCHEMA = _schema_estrito(_NOTA_TOOL["input_schema"])
+_NOTA_JSON_SCHEMA_CLASSICA = _schema_estrito(_NOTA_TOOL_CLASSICA["input_schema"])
 
 
 async def _gen_nota_anthropic(
@@ -1305,13 +1504,28 @@ async def _gen_nota_anthropic(
     except ImportError:
         return None
     client = anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
+    # A pesquisa roda UMA vez; o dossiê serve às duas tentativas de redação.
     dossie = await _pesquisar_contexto(client, mp, model=model)
-    user_content = _nota_user_content(mp, dossie)
+
+    async def redigir(classico: bool) -> dict | None:
+        return await _redigir_anthropic(
+            client, anthropic, mp, dossie, model, effort, classico=classico)
+
+    return await _redigir_com_rede(redigir, mp)
+
+
+async def _redigir_anthropic(
+    client, anthropic, mp: dict, dossie: str, model: str, effort: str | None,
+    *, classico: bool,
+) -> dict | None:
+    user_content = _nota_user_content(mp, dossie, classico=classico)
     kwargs: dict = dict(
         model=model,
         max_tokens=16384,
-        system=[{"type": "text", "text": _NOTA_SYSTEM, "cache_control": {"type": "ephemeral"}}],
-        tools=[_NOTA_TOOL],
+        system=[{"type": "text",
+                 "text": _NOTA_SYSTEM_CLASSICO if classico else _NOTA_SYSTEM,
+                 "cache_control": {"type": "ephemeral"}}],
+        tools=[_NOTA_TOOL_CLASSICA if classico else _NOTA_TOOL],
         tool_choice={"type": "tool", "name": "nota_tecnica"},
         messages=[{"role": "user", "content": user_content + " Chame a ferramenta nota_tecnica."}],
     )
@@ -1338,7 +1552,8 @@ async def _gen_nota_anthropic(
             kwargs.pop("tool_choice")
             kwargs["extra_body"] = {"output_config": {
                 **output_config,
-                "format": {"type": "json_schema", "schema": _NOTA_JSON_SCHEMA},
+                "format": {"type": "json_schema",
+                           "schema": _NOTA_JSON_SCHEMA_CLASSICA if classico else _NOTA_JSON_SCHEMA},
             }}
             kwargs["messages"] = [{"role": "user", "content": user_content}]
             resp = await api.create(**kwargs)
@@ -1348,12 +1563,16 @@ async def _gen_nota_anthropic(
             texto = "".join(b.text for b in resp.content
                             if getattr(b, "type", None) == "text")
             return json.loads(texto)
+        if resp.stop_reason == "max_tokens":
+            logger.warning("dou: nota MP %s/%s cortada pelo limite de saída",
+                           mp["numero"], mp["ano"])
         for block in resp.content:
             if getattr(block, "type", None) == "tool_use":
                 return block.input
         return None
     except Exception:
-        logger.exception("dou: falha (anthropic) na nota MP %s/%s", mp["numero"], mp["ano"])
+        logger.exception("dou: falha (anthropic) na nota %s MP %s/%s",
+                         "clássica" if classico else "estruturada", mp["numero"], mp["ano"])
         return None
 
 
@@ -1451,17 +1670,46 @@ async def _gen_nota_gemini(mp: dict, *, model_override: str | None = None) -> di
     except ImportError:
         return None
     client = genai.Client(api_key=settings.gemini_api_key)
+    # A pesquisa roda UMA vez; o dossiê serve às duas tentativas de redação.
     dossie = await _pesquisar_contexto_gemini(client, mp, model_override=model_override)
-    user_content = _nota_user_content(mp, dossie)
 
-    schema = types.Schema(
-        type=types.Type.OBJECT,
-        properties={
-            k: types.Schema(type=types.Type.STRING, description=v)
-            for k, v in _GEMINI_SCHEMA_PROPS.items()
-        },
-        required=["ementa", "p1_contexto", "p2_dispositivos"],
-    )
+    async def redigir(classico: bool) -> dict | None:
+        return await _redigir_gemini(client, types, mp, dossie, model_override,
+                                     classico=classico)
+
+    return await _redigir_com_rede(redigir, mp)
+
+
+def _schema_gemini(types, s: dict):
+    """O esquema da nota (JSON Schema da ferramenta) no formato do Gemini.
+    `property_ordering`: sem ele a API devolve os campos em ordem alfabética."""
+    if s["type"] == "object":
+        return types.Schema(
+            type=types.Type.OBJECT, description=s.get("description"),
+            properties={k: _schema_gemini(types, v) for k, v in s["properties"].items()},
+            required=list(s.get("required", [])),
+            property_ordering=list(s["properties"]),
+        )
+    if s["type"] == "array":
+        return types.Schema(type=types.Type.ARRAY, description=s.get("description"),
+                            items=_schema_gemini(types, s["items"]))
+    return types.Schema(type=types.Type.STRING, description=s.get("description"))
+
+
+async def _redigir_gemini(client, types, mp: dict, dossie: str,
+                          model_override: str | None, *, classico: bool) -> dict | None:
+    user_content = _nota_user_content(mp, dossie, classico=classico)
+    if classico:
+        schema = types.Schema(
+            type=types.Type.OBJECT,
+            properties={
+                k: types.Schema(type=types.Type.STRING, description=v)
+                for k, v in _GEMINI_SCHEMA_PROPS.items()
+            },
+            required=["ementa", "p1_contexto", "p2_dispositivos"],
+        )
+    else:
+        schema = _schema_gemini(types, _NOTA_TOOL["input_schema"])
 
     def _call(model: str) -> str:
         # max_output_tokens alto + thinking no MÍNIMO: o thinking automático
@@ -1471,7 +1719,7 @@ async def _gen_nota_gemini(mp: dict, *, model_override: str | None = None) -> di
         # depois pro padrão, em vez de derrubar a nota com 400.
         resp = gerar(
             client, model, user_content, "dou:nota", nivel="minimal",
-            system_instruction=_NOTA_SYSTEM,
+            system_instruction=_NOTA_SYSTEM_CLASSICO if classico else _NOTA_SYSTEM,
             response_mime_type="application/json",
             response_schema=schema,
             max_output_tokens=16384,
@@ -1482,11 +1730,16 @@ async def _gen_nota_gemini(mp: dict, *, model_override: str | None = None) -> di
     last_exc: Exception | None = None
     for model in models:
         try:
-            raw = await asyncio.wait_for(asyncio.to_thread(_call, model), timeout=120.0)
+            # A nota estruturada é mais longa que a de cinco parágrafos: mais
+            # tempo de escrita antes de desistir do modelo.
+            raw = await asyncio.wait_for(asyncio.to_thread(_call, model),
+                                         timeout=120.0 if classico else 180.0)
             data = json.loads(raw)
-            if not data.get("p1_contexto") or not data.get("p2_dispositivos"):
+            if not _nota_serve(data, classico=classico):
                 logger.warning("dou: nota gemini incompleta MP %s/%s (%s)", mp["numero"], mp["ano"], model)
-            logger.info("dou: nota gerada MP %s/%s via %s", mp["numero"], mp["ano"], model)
+            logger.info("dou: nota %s gerada MP %s/%s via %s",
+                        "clássica" if classico else "estruturada",
+                        mp["numero"], mp["ano"], model)
             return data
         except Exception as exc:
             last_exc = exc
@@ -1620,80 +1873,50 @@ def mensagem_grupo(mp: dict, nota: dict | None) -> str:
 _TEMPLATE_PATH = os.path.join(os.path.dirname(__file__), "..", "assets", "nota_template.docx")
 
 
-def _xml_escape(s: str) -> str:
-    return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            .replace('"', "&quot;"))
-
-
 def build_docx(mp: dict, nota: dict | None) -> bytes:
-    """Preenche o template institucional do Podemos (placeholders {{...}})
-    com os dados da MP + nota técnica. Retorna os bytes do .docx.
+    """O .docx da nota técnica: a casca do modelo institucional
+    (`bot/assets/nota_template.docx` — estilos, logo, rodapé) com o corpo
+    montado por `nota_docx` a partir dos dados da MP e da nota.
 
-    O visual é o do modelo (`bot/assets/nota_template.docx`): desde dez/2026,
-    o da Nota Técnica Analítica — título com o logo, caixa de prazos com o
-    alerta das emendas, texto e caixa de vigência. O conteúdo é o mesmo de
-    antes (ementa + P1..P5)."""
-    nota = nota or {}
+    Formato da Nota Técnica Analítica (dez/2026): título com o logo, frase-
+    síntese, caixas "Prazos", "O que a MP faz" e "Pontos de atenção",
+    objetivos, contexto, uma seção com quadro por instrumento, leitura de
+    conjunto e as caixas "Regulamentação" e "Vigência". Nota no formato antigo
+    (ementa + P1..P5) ou nenhuma nota saem no mesmo visual, em texto corrido."""
     pub = date.fromisoformat(mp["data_publicacao"])
     prazos = compute_prazos(pub)
     num = _num_fmt(mp["numero"])
     edicao_txt = "Edição Extra" if mp.get("edicao") == "Extra" else "Edição"
-    ementa = nota.get("ementa") or mp.get("ementa") or ""
-
-    intro = (
-        f"A {edicao_txt} do Diário Oficial da União de {_data_extenso(pub)} "
-        f"publicou a Medida Provisória nº {num}/{mp['ano']}, que "
-    )
-    paragrafos = [
-        nota.get("p1_contexto") or ementa,
-        nota.get("p2_dispositivos") or "",
-        nota.get("p3_continuacao") or " ",
-        nota.get("p4_sintese") or " ",
-        nota.get("p5_fechamento") or " ",
-    ]
-
-    repl = {
-        "{{EFICACIA}}": f"{_br(pub)} a {_br(prazos['eficacia_fim'])}, prorrogável por mais 60 dias",
-        # Cartão "Eficácia" da caixa de prazos: o período em destaque; a
-        # prorrogação é texto fixo do modelo, em letra menor.
-        "{{EFICACIA_RANGE}}": f"{_br(pub)} a {_br(prazos['eficacia_fim'])}",
-        "{{SOBRESTAMENTO}}": _br(prazos["sobrestamento"]),
-        "{{EMENDAS_RANGE}}": f"{_br(pub)} a {_br(prazos['emendas_fim'])}",
-        "{{EMENDAS_FIM}}": _br(prazos["emendas_fim"]),
-        "{{INTRO}}": intro,
-        "{{EMENTA}}": ementa,
-        "{{NUM_FULL}}": num,
-        # Linha de identificação do formato novo (dez/2026): "MPV nº 1.404/2026 ·
-        # publicada no Diário Oficial da União de 04/12/2026". O ano sai da MP —
-        # no modelo antigo ele estava escrito à mão no cabeçalho ("de 2026").
-        "{{ANO}}": str(mp["ano"]),
-        "{{DATA_PUB}}": _br(pub),
-        "{{P1}}": paragrafos[0],
-        "{{P2}}": paragrafos[1],
-        "{{P3}}": paragrafos[2],
-        "{{P4}}": paragrafos[3],
-        "{{P5}}": paragrafos[4],
+    nota = nota if isinstance(nota, dict) else {}
+    ementa = nota.get("ementa") if isinstance(nota.get("ementa"), str) else ""
+    d = {
+        "num": num,
+        "ano": str(mp["ano"]),
+        "data_pub": _br(pub),
+        "ementa": (ementa or mp.get("ementa") or "").strip(),
+        "intro": (
+            f"A {edicao_txt} do Diário Oficial da União de {_data_extenso(pub)} "
+            f"publicou a Medida Provisória nº {num}/{mp['ano']}, que "
+        ),
+        "eficacia_range": f"{_br(pub)} a {_br(prazos['eficacia_fim'])}",
+        "sobrestamento": _br(prazos["sobrestamento"]),
+        "emendas_range": f"{_br(pub)} a {_br(prazos['emendas_fim'])}",
+        "emendas_fim": _br(prazos["emendas_fim"]),
     }
+    try:
+        corpo = nota_docx.corpo(d, nota)
+    except Exception:
+        # Rede: o montador trata resposta malformada, mas um erro que escape
+        # não pode deixar a MP sem documento. Sai a nota-base (prazos + ementa).
+        logger.exception("dou: falha ao montar o corpo da nota MP %s/%s; "
+                         "saindo a nota-base", mp.get("numero"), mp.get("ano"))
+        corpo = nota_docx.corpo(d, None)
 
     with zipfile.ZipFile(_TEMPLATE_PATH) as zin:
         names = zin.namelist()
         contents = {n: zin.read(n) for n in names}
-
-    for target in ("word/document.xml", "word/header1.xml"):
-        xml = contents[target].decode("utf-8")
-        # Parágrafo que ficaria em branco (P3..P5 de MP curta, P2 sem nota) sai
-        # do documento: três linhas vazias empurravam a caixa "Vigência"
-        # sozinha pra página seguinte. Só casa com o parágrafo simples do
-        # modelo novo ("<w:p>" sem atributos); em qualquer outro, nada muda.
-        for n in range(2, 6):
-            token = "{{P%d}}" % n
-            if not repl[token].strip():
-                xml = re.sub(
-                    r"<w:p>(?:(?!</w:p>).)*" + re.escape(token) + r"(?:(?!</w:p>).)*</w:p>",
-                    "", xml, flags=re.S)
-        for token, value in repl.items():
-            xml = xml.replace(token, _xml_escape(value))
-        contents[target] = xml.encode("utf-8")
+    contents["word/document.xml"] = nota_docx.trocar_corpo(
+        contents["word/document.xml"].decode("utf-8"), corpo).encode("utf-8")
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zout:
@@ -1938,6 +2161,9 @@ async def gerar_e_enviar_nota(bot, user, mp: dict, *, caption_extra: str | None 
         partes.append(caption_extra)
     if not nota:
         partes.append("⚠️ Nota gerada sem análise da IA (texto base).")
+    elif not nota_docx.estruturada(nota_docx.normalizar_nota(nota)):
+        partes.append("⚠️ A nota estruturada (com os quadros) não saiu; "
+                      "segue em texto corrido.")
     await bot.send_document(
         user.id,
         BufferedInputFile(docx_bytes, filename=docx_filename(mp)),

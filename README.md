@@ -54,10 +54,18 @@ provider/modelo em runtime, além de **voz** (STT) e **imagens** (visão).
 - **Medidas Provisórias — publicação no Diário Oficial (DOU)**: autentica no
   **Inlabs**, baixa os ZIPs do DOU (DO1E + DO1), extrai as MPs do dia e entrega
   um aviso (número, ementa, prazos, link) + **nota técnica em DOCX** no padrão
-  institucional (desde dez/2026, o visual da Nota Técnica Analítica da
-  Liderança: título com o logo, caixa de prazos com o alerta das emendas,
-  texto e caixa de vigência), gerada por IA em duas fases (pesquisa de contexto com busca
-  web + redação estruturada). Os prazos de **eficácia** e **sobrestamento**
+  institucional (desde dez/2026, o formato da Nota Técnica Analítica da
+  Liderança: título com o logo, frase-síntese, caixas **Prazos** — com o alerta
+  das emendas —, **O que a MP faz** (quadro de eixos) e **Pontos de atenção**,
+  seções *Objetivos* e *Contexto* (com o quadro dos atos correlatos), uma seção
+  numerada com quadro *Aspecto / Onde / Regra* para cada instrumento da MP,
+  *Leitura de conjunto e impacto fiscal* e as caixas **Regulamentação** e
+  **Vigência**), gerada por IA em duas fases (pesquisa de contexto com busca
+  web + redação estruturada). A IA entrega as partes da nota e o corpo do DOCX
+  é montado a partir delas (`bot/services/nota_docx.py`). Se a nota estruturada
+  não sair (erro, resposta vazia ou cortada), a redação é refeita no formato
+  de cinco parágrafos e a nota sai em texto corrido, no mesmo visual, com
+  aviso na legenda do arquivo — a MP não fica sem análise. Os prazos de **eficácia** e **sobrestamento**
   descontam o **recesso parlamentar** (CF art. 62 §4º; recesso 18–31/jul e
   23/dez–1º/fev), como o Congresso adota — não são dias corridos. A detecção de
   MP nova está integrada ao **agente proativo** (avisa nas janelas do dia e
@@ -1129,6 +1137,7 @@ bot/
 │   ├── congress.py               # scraper pauta do Congresso
 │   ├── cinema.py                 # sessões/programação Cinemark (API + cache)
 │   ├── dou_monitor.py            # Inlabs/DOU + nota técnica + DOCX
+│   ├── nota_docx.py              # corpo do DOCX da nota (caixas, quadros, seções)
 │   ├── proactive.py              # agente proativo (coletores + orquestrador)
 │   ├── financeiro.py             # gerenciador financeiro (Firestore)
 │   ├── finance_guard.py          # blindagem anti-alucinação de lançamento
@@ -1145,7 +1154,7 @@ bot/
 │   ├── viagem.py                 # modo viagem (período, fuso efetivo, destino)
 │   └── scheduler.py              # loop async (trânsito, proativo, watch, lembretes, purge)
 └── assets/
-    └── nota_template.docx        # template da nota técnica (aparência: scripts/monta_nota_template.py)
+    └── nota_template.docx        # casca da nota técnica: estilos, logo, rodapé (scripts/monta_nota_template.py); o corpo vem de services/nota_docx.py
 scripts/
 ├── setup-swap.sh
 └── backup.sh
