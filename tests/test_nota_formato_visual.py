@@ -154,9 +154,73 @@ def test_nota_estruturada_tem_as_caixas_e_o_corpo_na_ordem_do_pdf():
     assert texto.rstrip().endswith(ASSINATURA)
     assert "Regulamentação.. " not in texto          # título que já veio com ponto não duplica
     assert "Objetivos, primeiro parágrafo.Objetivos" in texto   # dois parágrafos, não um só colado no XML
-    assert doc.count("<w:tblHeader/>") == 4          # eixos, atos e um quadro por seção
+    assert doc.count("<w:tblHeader/>") == 3          # cabeçalho repetido: atos e um quadro por seção
     assert 'r:embed="rIdLogo"' in doc and doc.count("<w:sectPr>") == 1
     assert doc.rstrip().endswith("</w:sectPr></w:body></w:document>")
+
+
+def _tabelas_do_corpo(doc: str) -> list:
+    corpo = minidom.parseString(doc.encode("utf-8")).getElementsByTagName("w:body")[0]
+    return [e for e in corpo.childNodes if e.nodeName == "w:tbl"]
+
+
+def _linhas(tbl) -> list:
+    return [e for e in tbl.childNodes if e.nodeName == "w:tr"]
+
+
+def _txt(no) -> str:
+    return "".join(t.firstChild.data for t in no.getElementsByTagName("w:t") if t.firstChild)
+
+
+def test_caixas_de_tamanho_variavel_continuam_na_pagina_seguinte():
+    """Nota real da MP 1.404/2026 (04/12/2026): a 1ª e a 2ª páginas saíram com
+    uma caixa cada e meia página em branco. Cada caixa era UMA célula
+    indivisível; a que não cabia no resto da página pulava inteira. Agora a
+    caixa é uma tabela com uma linha por item e quebra entre itens."""
+    doc = _doc(MP, NOTA)
+    caixas = {_txt(_linhas(t)[0]).split("  ")[0][:14]: t for t in _tabelas_do_corpo(doc)}
+    eixos = next(t for k, t in caixas.items() if k.startswith("O que a MP faz"))
+    pontos = next(t for k, t in caixas.items() if k.startswith("Pontos de aten"))
+    regul = next(t for k, t in caixas.items() if k.startswith("Regulamentação"))
+
+    # pontos de atenção e regulamentação: uma linha por item; o título vai na
+    # linha do 1º item (não fica sozinho no pé da página)
+    for tbl, itens in ((pontos, NOTA["pontos_atencao"]), (regul, NOTA["regulamentacao"])):
+        linhas = _linhas(tbl)
+        assert len(linhas) == len(itens)
+        assert not tbl.getElementsByTagName("w:tbl")           # nada aninhado
+    assert _txt(_linhas(pontos)[0]) == "Pontos de atenção•Risco fiscal. A União assume o risco integral."
+    assert _txt(_linhas(pontos)[1]) == "•Regulamentação. Depende de atos infralegais."
+    assert _txt(_linhas(regul)[0]).endswith("infralegal:•resolução do Conselho Monetário Nacional;")
+
+    # "O que a MP faz": caixa e quadro são uma tabela só — título, cabeçalho,
+    # uma linha por eixo e o fecho
+    linhas = _linhas(eixos)
+    assert not eixos.getElementsByTagName("w:tbl")
+    assert [_txt(l) for l in linhas] == [
+        "O que a MP faz", "EixoDispositivoConteúdo",
+        "Créditoart. 2ºTeto de três bilhões.", "Renúncia de receitaarts. 4º e 5ºIRRF a 3%.",
+        "Nenhum dos eixos configura crédito extraordinário."]
+    # título → cabeçalho → 1ª linha e última linha → fecho não se separam
+    presas = [bool(l.getElementsByTagName("w:keepNext")) for l in linhas]
+    assert presas == [True, True, False, True, False]
+
+    # toda linha de toda tabela é indivisível (a quebra é sempre ENTRE linhas)
+    assert doc.count("<w:tr>") == doc.count("<w:cantSplit/>")
+    # e nenhuma caixa leva "manter com o próximo" solto: na célula única, a
+    # marca prendia a caixa inteira
+    for tbl in (pontos, regul):
+        assert not tbl.getElementsByTagName("w:keepNext")
+
+
+def test_caixa_de_eixos_sem_fecho_e_com_um_item_so():
+    nota = dict(NOTA, eixos_obs="", pontos_atencao=NOTA["pontos_atencao"][:1],
+                regulamentacao=NOTA["regulamentacao"][:1])
+    doc = _doc(MP, nota)
+    eixos = next(t for t in _tabelas_do_corpo(doc) if _txt(_linhas(t)[0]) == "O que a MP faz")
+    assert [_txt(l) for l in _linhas(eixos)][-1] == ""        # linha de respiro no lugar do fecho
+    assert not _linhas(eixos)[-2].getElementsByTagName("w:keepNext")
+    assert "Pontos de atenção•Risco fiscal. " in _texto(doc)
 
 
 def test_nota_estruturada_parcial_so_traz_os_blocos_que_vieram():

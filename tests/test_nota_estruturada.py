@@ -167,3 +167,22 @@ def test_legenda_avisa_quando_a_nota_sai_em_texto_corrido(monkeypatch) -> None:
     assert _entregar(monkeypatch, _ESTRUTURADA) is None
     assert "não saiu" in _entregar(monkeypatch, _CLASSICA)
     assert "sem análise da IA" in _entregar(monkeypatch, None)
+
+
+def test_prompt_da_estruturada_cobra_coesao() -> None:
+    """Dono, 04/12/2026, sobre as primeiras notas estruturadas: "o texto não
+    está coeso, parece que a IA escreveu trechos individuais e sem se
+    relacionar ao todo" — frases curtas empilhadas, sem sujeito e sem
+    conectivo. A regra de coesão e os exemplos (inclusive o trecho que o dono
+    apontou, como contraexemplo) ficam no prompt da nota estruturada; o
+    clássico, que não tinha o problema, segue como estava."""
+    novo, classico = dou_monitor._NOTA_SYSTEM, dou_monitor._NOTA_SYSTEM_CLASSICO
+    for trecho in ("COESÃO", "não um formulário de campos soltos", "Sujeito sempre explícito",
+                   "É PROIBIDO empilhar frases curtas", "Cada parte conversa com o todo",
+                   "ASSIM NÃO", "ASSIM SIM",
+                   "Os três instrumentos atuam sobre liquidez e custo de capital do setor."):
+        assert trecho in novo, trecho
+    assert "COESÃO" not in classico and "ASSIM NÃO" not in classico
+    # as regras de sempre continuam nos dois
+    for p in (novo, classico):
+        assert "REGRA DE IMPACTO" in p and "SÉRIE DE MPs 2026" in p

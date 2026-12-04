@@ -68,7 +68,9 @@ def r(texto: str, sz: int = 22, b: bool = False, i: bool = False,
 def p(runs: str = "", jc: str = "both", antes: int = 0, depois: int = 120,
       linha: int | None = None, borda: tuple | None = None, segue: bool = False,
       sz_marca: int | None = None, recuo: int | None = None) -> str:
-    """Um parágrafo. `recuo`: item de lista (marcador pendurado, em twips)."""
+    """Um parágrafo. `recuo`: item de lista (marcador pendurado, em twips).
+    `segue`: não se separa do parágrafo seguinte (em tabela: a linha não se
+    separa da linha seguinte)."""
     pr = ""
     if segue:
         pr += "<w:keepNext/>"
@@ -100,11 +102,15 @@ FIM_DE_CELULA = p(depois=0, sz_marca=2)     # o Word exige parágrafo depois de 
 ESPACO = p(depois=0, sz_marca=12)           # respiro entre blocos (duas tabelas seguidas se fundiriam)
 
 
-def _tbl(larguras: list[int], linhas_xml: str, mar: tuple[int, int, int, int]) -> str:
+def _tbl(larguras: list[int], linhas_xml: str, mar: tuple[int, int, int, int],
+         moldura: str = "") -> str:
+    """`moldura`: cor da borda de 1,5 pt em volta da tabela (sem linhas internas)."""
     t, e, b, d = mar
     grid = "".join(f'<w:gridCol w:w="{w}"/>' for w in larguras)
+    borda = (f"<w:tblBorders>{bordas(moldura, 12)}"
+             '<w:insideH w:val="nil"/><w:insideV w:val="nil"/></w:tblBorders>') if moldura else ""
     return (
-        f'<w:tbl><w:tblPr><w:tblW w:w="{sum(larguras)}" w:type="dxa"/>'
+        f'<w:tbl><w:tblPr><w:tblW w:w="{sum(larguras)}" w:type="dxa"/>{borda}'
         '<w:tblLayout w:type="fixed"/><w:tblCellMar>'
         f'<w:top w:w="{t}" w:type="dxa"/><w:left w:w="{e}" w:type="dxa"/>'
         f'<w:bottom w:w="{b}" w:type="dxa"/><w:right w:w="{d}" w:type="dxa"/></w:tblCellMar>'
@@ -117,37 +123,106 @@ def _tc(largura: int, conteudo: str, props: str = "") -> str:
     return f'<w:tc><w:tcPr><w:tcW w:w="{largura}" w:type="dxa"/>{props}</w:tcPr>{conteudo}</w:tc>'
 
 
+def _mar(t: int, e: int, b: int, d: int) -> str:
+    return (f'<w:tcMar><w:top w:w="{t}" w:type="dxa"/><w:left w:w="{e}" w:type="dxa"/>'
+            f'<w:bottom w:w="{b}" w:type="dxa"/><w:right w:w="{d}" w:type="dxa"/></w:tcMar>')
+
+
+def _linha(celulas_xml: str, cabecalho: bool = False) -> str:
+    """Uma linha de tabela que não se parte no meio entre duas páginas."""
+    return ("<w:tr><w:trPr><w:cantSplit/>" + ("<w:tblHeader/>" if cabecalho else "")
+            + f"</w:trPr>{celulas_xml}</w:tr>")
+
+
 def tabela(larguras: list[int], celulas: list[tuple[str, str]],
            mar: tuple[int, int, int, int] = (0, 0, 0, 0)) -> str:
     """Tabela de UMA linha, que não se divide entre páginas (molduras, cartões)."""
-    tcs = "".join(_tc(w, cont, props) for w, (cont, props) in zip(larguras, celulas))
-    return _tbl(larguras, f"<w:tr><w:trPr><w:cantSplit/></w:trPr>{tcs}</w:tr>", mar)
+    return _tbl(larguras, _linha("".join(
+        _tc(w, cont, props) for w, (cont, props) in zip(larguras, celulas))), mar)
+
+
+_BORDA_DADO = f"<w:tcBorders>{bordas(BORDA_QUADRO, 6)}</w:tcBorders>"
+_MAR_DADO = (60, 100, 60, 100)
+
+
+def _celulas_do_quadro(larguras: list[int], textos: list[str], cabecalho: bool,
+                       segue: bool = False) -> str:
+    fundo = FUNDO_CAB if cabecalho else "FFFFFF"
+    return "".join(
+        _tc(w, p(r(t, sz=20, b=(cabecalho or n == 0)), jc="left", depois=0, linha=300, segue=segue),
+            _BORDA_DADO + f'<w:shd w:val="clear" w:color="auto" w:fill="{fundo}"/>')
+        for n, (w, t) in enumerate(zip(larguras, textos)))
 
 
 def quadro(larguras: list[int], cabecalho: list[str], linhas: list[list[str]]) -> str:
     """Quadro de dados da NTA: cabeçalho azul-claro (repetido se o quadro passar
     de página), 1ª coluna em negrito, linha que não se parte no meio."""
-    borda = f"<w:tcBorders>{bordas(BORDA_QUADRO, 6)}</w:tcBorders>"
-    cab = "".join(
-        _tc(w, p(r(t, sz=20, b=True), jc="left", depois=0, linha=300),
-            borda + f'<w:shd w:val="clear" w:color="auto" w:fill="{FUNDO_CAB}"/>')
-        for w, t in zip(larguras, cabecalho))
-    xml = f"<w:tr><w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>{cab}</w:tr>"
-    for linha in linhas:
-        tcs = "".join(
-            _tc(w, p(r(t, sz=20, b=(n == 0)), jc="left", depois=0, linha=300),
-                borda + '<w:shd w:val="clear" w:color="auto" w:fill="FFFFFF"/>')
-            for n, (w, t) in enumerate(zip(larguras, linha)))
-        xml += f"<w:tr><w:trPr><w:cantSplit/></w:trPr>{tcs}</w:tr>"
-    return _tbl(larguras, xml, (60, 100, 60, 100))
+    xml = _linha(_celulas_do_quadro(larguras, cabecalho, True), cabecalho=True)
+    xml += "".join(_linha(_celulas_do_quadro(larguras, l, False)) for l in linhas)
+    return _tbl(larguras, xml, _MAR_DADO)
 
 
-def caixa(titulo: str, conteudo: str) -> str:
-    """Caixa azul da NTA: borda de 1,5 pt, fundo azul-claro e título em maiúsculas."""
-    cab = p(r(titulo, sz=22, b=True, cor=AZUL, caps=True, esp=6), jc="left", depois=60, segue=True)
-    props = (f"<w:tcBorders>{bordas(AZUL, 12)}</w:tcBorders>"
-             f'<w:shd w:val="clear" w:color="auto" w:fill="{FUNDO_CAIXA}"/>')
-    return tabela([LARG], [(cab + conteudo, props)], mar=(110, PAD, 110, PAD))
+# Caixas azuis da NTA. São tabelas de VÁRIAS linhas (uma por bloco/item), cada
+# linha indivisível: quando a caixa não cabe no resto da página, ela CONTINUA
+# na página seguinte, quebrando entre um item e outro. A 1ª versão fazia a
+# caixa inteira numa célula indivisível — caixa de tamanho variável (eixos,
+# pontos de atenção) pulava toda para a página seguinte e deixava meia página
+# em branco: a nota da MP 1.404/2026 saiu com a 1ª e a 2ª páginas com uma
+# caixa cada. O título vai na MESMA linha do 1º bloco, pra não ficar sozinho
+# no pé da página.
+_FUNDO_DA_CAIXA = f'<w:shd w:val="clear" w:color="auto" w:fill="{FUNDO_CAIXA}"/>'
+_RESPIRO = 110                   # espaço entre a borda da caixa e o conteúdo, em cima e embaixo
+
+
+def _titulo_de_caixa(titulo: str, segue: bool = False) -> str:
+    return p(r(titulo, sz=22, b=True, cor=AZUL, caps=True, esp=6), jc="left", depois=60, segue=segue)
+
+
+def caixa(titulo: str, blocos: list[str] | str) -> str:
+    """Caixa azul: borda de 1,5 pt, fundo azul-claro e título em maiúsculas.
+    `blocos`: cada um é uma linha da caixa, que não se parte entre páginas; a
+    caixa pode quebrar ENTRE blocos. Um bloco só = caixa indivisível."""
+    blocos = [blocos] if isinstance(blocos, str) else (list(blocos) or [""])
+    blocos[0] = _titulo_de_caixa(titulo) + blocos[0]
+    ultimo = len(blocos) - 1
+    linhas = "".join(
+        _linha(_tc(LARG, b, _FUNDO_DA_CAIXA + _mar(
+            _RESPIRO if k == 0 else 0, PAD, _RESPIRO if k == ultimo else 0, PAD)))
+        for k, b in enumerate(blocos))
+    return _tbl([LARG], linhas, (0, PAD, 0, PAD), moldura=AZUL)
+
+
+def caixa_com_quadro(titulo: str, larguras: list[int], cabecalho: list[str],
+                     linhas: list[list[str]], obs: str = "") -> str:
+    """Caixa azul cujo conteúdo é um quadro de dados (ex.: "O que a MP faz").
+
+    Caixa e quadro são UMA tabela só: colunas de respiro nas laterais e, no
+    meio, as colunas do quadro. Assim cada linha do quadro é uma linha comum
+    de tabela e a caixa quebra de página entre linhas. (Quadro posto DENTRO de
+    uma célula da caixa não quebra bem: ou a caixa pula inteira de página, ou
+    o conteúdo é cortado na quebra.) `larguras` somam INT.
+
+    Título e cabeçalho levam "manter com o próximo": em tabela, a marca prende
+    a linha à linha seguinte — título, cabeçalho e 1ª linha de dados ficam
+    juntos."""
+    cols = [PAD] + list(larguras) + [PAD]
+    vazio = p(depois=0, sz_marca=2)
+    lado = _tc(PAD, vazio, _FUNDO_DA_CAIXA + _mar(0, 0, 0, 0))
+    inteira = f'<w:gridSpan w:val="{len(cols)}"/>' + _FUNDO_DA_CAIXA
+
+    xml = _linha(_tc(LARG, _titulo_de_caixa(titulo, segue=True),
+                     inteira + _mar(_RESPIRO, PAD, 0, PAD)))
+    xml += _linha(lado + _celulas_do_quadro(larguras, cabecalho, True, segue=True) + lado)
+    fecho = "".join(p(r(t), depois=0, linha=LINHA) for t in _partes(obs))
+    # a observação de fecho não fica sozinha na página seguinte: a última linha
+    # de dados vai com ela
+    xml += "".join(
+        _linha(lado + _celulas_do_quadro(larguras, l, False,
+                                         segue=bool(fecho) and k == len(linhas) - 1) + lado)
+        for k, l in enumerate(linhas))
+    xml += _linha(_tc(LARG, fecho or vazio,
+                      inteira + _mar(80 if fecho else 0, PAD, _RESPIRO, PAD)))
+    return _tbl(cols, xml, _MAR_DADO, moldura=AZUL)
 
 
 def titulo_secao(texto: str, dispositivos: str = "") -> str:
@@ -321,16 +396,14 @@ def _caixas_de_abertura(n: dict) -> str:
     x = ""
     if n["eixos"]:
         l1, l2 = int(INT * 0.21), int(INT * 0.14)
-        q = quadro([l1, l2, INT - l1 - l2], ["Eixo", "Dispositivo", "Conteúdo"],
-                   [[e["eixo"], e["dispositivo"], e["conteudo"]] for e in n["eixos"]])
-        obs = (p(depois=0, sz_marca=8) + "".join(
-            p(r(t), depois=0, linha=LINHA) for t in _partes(n["eixos_obs"]))) if n["eixos_obs"] else FIM_DE_CELULA
-        x += ESPACO + caixa("O que a MP faz", q + obs)
+        x += ESPACO + caixa_com_quadro(
+            "O que a MP faz", [l1, l2, INT - l1 - l2], ["Eixo", "Dispositivo", "Conteúdo"],
+            [[e["eixo"], e["dispositivo"], e["conteudo"]] for e in n["eixos"]], obs=n["eixos_obs"])
     if n["pontos_atencao"]:
-        itens = "".join(
+        itens = [
             item((r(pt["titulo"].rstrip(".: ") + ". ", b=True) if pt["titulo"] else "") + r(pt["texto"]),
                  depois=0 if k == len(n["pontos_atencao"]) - 1 else 60)
-            for k, pt in enumerate(n["pontos_atencao"]))
+            for k, pt in enumerate(n["pontos_atencao"])]
         x += ESPACO + caixa("Pontos de atenção", itens)
     return x
 
@@ -363,11 +436,11 @@ def _secoes(n: dict) -> str:
     if leitura:
         x += titulo_secao("Leitura de conjunto e impacto fiscal") + "".join(paragrafos(t) for t in leitura)
     if n["regulamentacao"]:
-        itens = "".join(item(r(t), depois=0 if k == len(n["regulamentacao"]) - 1 else 60)
-                        for k, t in enumerate(n["regulamentacao"]))
+        itens = [item(r(t), depois=0 if k == len(n["regulamentacao"]) - 1 else 60)
+                 for k, t in enumerate(n["regulamentacao"])]
         abre = p(r("A efetividade das medidas depende de regulamentação infralegal:"),
                  depois=60, linha=LINHA)
-        x += ESPACO + caixa("Regulamentação de que a MP depende", abre + itens)
+        x += ESPACO + caixa("Regulamentação de que a MP depende", [abre + itens[0]] + itens[1:])
     return x
 
 
