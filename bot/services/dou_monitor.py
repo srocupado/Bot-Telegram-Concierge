@@ -1627,7 +1627,12 @@ def _xml_escape(s: str) -> str:
 
 def build_docx(mp: dict, nota: dict | None) -> bytes:
     """Preenche o template institucional do Podemos (placeholders {{...}})
-    com os dados da MP + nota técnica. Retorna os bytes do .docx."""
+    com os dados da MP + nota técnica. Retorna os bytes do .docx.
+
+    O visual é o do modelo (`bot/assets/nota_template.docx`): desde dez/2026,
+    o da Nota Técnica Analítica — título com o logo, caixa de prazos com o
+    alerta das emendas, texto e caixa de vigência. O conteúdo é o mesmo de
+    antes (ementa + P1..P5)."""
     nota = nota or {}
     pub = date.fromisoformat(mp["data_publicacao"])
     prazos = compute_prazos(pub)
@@ -1649,12 +1654,20 @@ def build_docx(mp: dict, nota: dict | None) -> bytes:
 
     repl = {
         "{{EFICACIA}}": f"{_br(pub)} a {_br(prazos['eficacia_fim'])}, prorrogável por mais 60 dias",
+        # Cartão "Eficácia" da caixa de prazos: o período em destaque; a
+        # prorrogação é texto fixo do modelo, em letra menor.
+        "{{EFICACIA_RANGE}}": f"{_br(pub)} a {_br(prazos['eficacia_fim'])}",
         "{{SOBRESTAMENTO}}": _br(prazos["sobrestamento"]),
         "{{EMENDAS_RANGE}}": f"{_br(pub)} a {_br(prazos['emendas_fim'])}",
         "{{EMENDAS_FIM}}": _br(prazos["emendas_fim"]),
         "{{INTRO}}": intro,
         "{{EMENTA}}": ementa,
         "{{NUM_FULL}}": num,
+        # Linha de identificação do formato novo (dez/2026): "MPV nº 1.404/2026 ·
+        # publicada no Diário Oficial da União de 04/12/2026". O ano sai da MP —
+        # no modelo antigo ele estava escrito à mão no cabeçalho ("de 2026").
+        "{{ANO}}": str(mp["ano"]),
+        "{{DATA_PUB}}": _br(pub),
         "{{P1}}": paragrafos[0],
         "{{P2}}": paragrafos[1],
         "{{P3}}": paragrafos[2],
@@ -1668,6 +1681,16 @@ def build_docx(mp: dict, nota: dict | None) -> bytes:
 
     for target in ("word/document.xml", "word/header1.xml"):
         xml = contents[target].decode("utf-8")
+        # Parágrafo que ficaria em branco (P3..P5 de MP curta, P2 sem nota) sai
+        # do documento: três linhas vazias empurravam a caixa "Vigência"
+        # sozinha pra página seguinte. Só casa com o parágrafo simples do
+        # modelo novo ("<w:p>" sem atributos); em qualquer outro, nada muda.
+        for n in range(2, 6):
+            token = "{{P%d}}" % n
+            if not repl[token].strip():
+                xml = re.sub(
+                    r"<w:p>(?:(?!</w:p>).)*" + re.escape(token) + r"(?:(?!</w:p>).)*</w:p>",
+                    "", xml, flags=re.S)
         for token, value in repl.items():
             xml = xml.replace(token, _xml_escape(value))
         contents[target] = xml.encode("utf-8")

@@ -54,7 +54,9 @@ provider/modelo em runtime, além de **voz** (STT) e **imagens** (visão).
 - **Medidas Provisórias — publicação no Diário Oficial (DOU)**: autentica no
   **Inlabs**, baixa os ZIPs do DOU (DO1E + DO1), extrai as MPs do dia e entrega
   um aviso (número, ementa, prazos, link) + **nota técnica em DOCX** no padrão
-  institucional, gerada por IA em duas fases (pesquisa de contexto com busca
+  institucional (desde dez/2026, o visual da Nota Técnica Analítica da
+  Liderança: título com o logo, caixa de prazos com o alerta das emendas,
+  texto e caixa de vigência), gerada por IA em duas fases (pesquisa de contexto com busca
   web + redação estruturada). Os prazos de **eficácia** e **sobrestamento**
   descontam o **recesso parlamentar** (CF art. 62 §4º; recesso 18–31/jul e
   23/dez–1º/fev), como o Congresso adota — não são dias corridos. A detecção de
@@ -1143,7 +1145,7 @@ bot/
 │   ├── viagem.py                 # modo viagem (período, fuso efetivo, destino)
 │   └── scheduler.py              # loop async (trânsito, proativo, watch, lembretes, purge)
 └── assets/
-    └── nota_template.docx        # template da nota técnica
+    └── nota_template.docx        # template da nota técnica (aparência: scripts/monta_nota_template.py)
 scripts/
 ├── setup-swap.sh
 └── backup.sh
